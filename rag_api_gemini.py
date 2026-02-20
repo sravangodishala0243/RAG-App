@@ -1,284 +1,150 @@
-"""
-Simple RAG API with Gemini and Pinecone
-Supports TXT, PDF, DOCX and JSON uploads
-"""
-
-from fastapi import FastAPI, File, UploadFile, HTTPException
-from pydantic import BaseModel
-from typing import List, Dict
 import os
 import io
 import json
+import uvicorn
+import docx
+import gradio as gr
+from typing import List, Dict
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from pydantic import BaseModel
 from pinecone import Pinecone, ServerlessSpec
 import google.genai as genai
 from PyPDF2 import PdfReader
-import docx
 from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer
 
 # ==============================
-# Load Environment Variables
+# Configuration & Init
 # ==============================
 load_dotenv()
-
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-if not PINECONE_API_KEY:
-    raise ValueError("PINECONE_API_KEY not set")
-if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY not set")
-
-# ==============================
-# App Initialization
-# ==============================
-app = FastAPI(
-    title="RAG API with Gemini",
-    version="2.0.0"
-)
+pc = Pinecone(api_key=PINECONE_API_KEY)
+client = genai.Client(api_key=GEMINI_API_KEY)
+embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
 
 INDEX_NAME = "gemini-rag"
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 200
 
-# ==============================
-# Initialize Services
-# ==============================
-pc = Pinecone(api_key=PINECONE_API_KEY)
-client = genai.Client(api_key=GEMINI_API_KEY)
-embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+# Setup Pinecone
+if INDEX_NAME not in [idx.name for idx in pc.list_indexes()]:
+    pc.create_index(
+        name=INDEX_NAME,
+        dimension=384,
+        metric="cosine",
+        spec=ServerlessSpec(cloud="aws", region="us-east-1")
+    )
+index = pc.Index(INDEX_NAME)
+
+app = FastAPI(title="RAG API with Gemini")
 
 # ==============================
-# Setup Pinecone Index
+# Core Logic (Shared by API & UI)
 # ==============================
-def setup_index():
-    existing_indexes = [idx.name for idx in pc.list_indexes()]
 
-    if INDEX_NAME not in existing_indexes:
-        pc.create_index(
-            name=INDEX_NAME,
-            dimension=384,
-            metric="cosine",
-            spec=ServerlessSpec(cloud="aws", region="us-east-1")
-        )
-
-    return pc.Index(INDEX_NAME)
-
-index = setup_index()
-
-# ==============================
-# Models
-# ==============================
-class QueryRequest(BaseModel):
-    question: str
-    top_k: int = 3
-
-class QueryResponse(BaseModel):
-    answer: str
-    sources: List[Dict]
-
-class UploadResponse(BaseModel):
-    message: str
-    filename: str
-    chunks_added: int
-
-# ==============================
-# Helper Functions
-# ==============================
-def extract_text_from_file(file: UploadFile):
-    content = file.file.read()
-
-    if file.filename.endswith(".txt"):
-        return content.decode("utf-8")
-
-    elif file.filename.endswith(".pdf"):
+def process_file_content(file_name: str, content: bytes):
+    """Extracts text, chunks it, and upserts to Pinecone."""
+    if file_name.endswith(".txt"):
+        text = content.decode("utf-8")
+    elif file_name.endswith(".pdf"):
         reader = PdfReader(io.BytesIO(content))
-        return "\n".join([page.extract_text() or "" for page in reader.pages])
-
-    elif file.filename.endswith(".docx"):
+        text = "\n".join([page.extract_text() or "" for page in reader.pages])
+    elif file_name.endswith(".docx"):
         doc = docx.Document(io.BytesIO(content))
-        return "\n".join([p.text for p in doc.paragraphs])
-
-    elif file.filename.endswith(".json"):
-        return json.loads(content.decode("utf-8"))
-
+        text = "\n".join([p.text for p in doc.paragraphs])
+    elif file_name.endswith(".json"):
+        text = json.dumps(json.loads(content.decode("utf-8")))
     else:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file type (.txt, .pdf, .docx, .json only)"
-        )
+        return None, "Unsupported format"
 
-def chunk_text(text: str) -> List[str]:
+    # Chunking
     chunks = []
-    start = 0
+    for i in range(0, len(text), CHUNK_SIZE - CHUNK_OVERLAP):
+        chunk = text[i : i + CHUNK_SIZE]
+        if chunk.strip(): chunks.append(chunk)
 
-    while start < len(text):
-        end = start + CHUNK_SIZE
-        chunk = text[start:end]
-        if chunk.strip():
-            chunks.append(chunk)
-        start = end - CHUNK_OVERLAP
+    # Embedding & Upsert
+    vectors = []
+    for i, chunk in enumerate(chunks):
+        embedding = embedding_model.encode(chunk).tolist()
+        vectors.append({
+            "id": f"{file_name}_{i}",
+            "values": embedding,
+            "metadata": {"text": chunk, "filename": file_name}
+        })
 
-    return chunks
+    index.upsert(vectors=vectors)
+    return len(chunks), None
 
-def get_embedding(text: str) -> List[float]:
-    return embedding_model.encode(text).tolist()
+@app.post("/query")
+def perform_query(question: str):
+    """Searches Pinecone and generates answer via Gemini."""
+    query_emb = embedding_model.encode(question).tolist()
+    results = index.query(vector=query_emb, top_k=3, include_metadata=True)
+
+    if not results.matches:
+        return "No relevant context found.", "No sources."
+
+    context = "\n\n".join([m.metadata['text'] for m in results.matches])
+    sources = "\n".join([f"- {m.metadata['filename']} (Score: {m.score:.2f})" for m in results.matches])
+
+    prompt = f"Context:\n{context}\n\nQuestion: {question}\nAnswer:"
+
+    # Note: Using gemini-2.0-flash as it's the current stable version
+    response = client.models.generate_content(model="gemini-2.0-flash", contents=prompt)
+    return response.text, sources
 
 # ==============================
-# Endpoints
+# FastAPI Routes
 # ==============================
-@app.get("/")
-def root():
-    return {"message": "RAG API Running"}
 
-@app.post("/upload", response_model=UploadResponse)
-async def upload_file(file: UploadFile = File(...)):
-
-    try:
-        data = extract_text_from_file(file)
-
-        # ==========================
-        # JSON HANDLING
-        # ==========================
-        if file.filename.endswith(".json"):
-
-            chunks = []
-
-            if isinstance(data, list):
-                for item in data:
-                    text_repr = json.dumps(item, ensure_ascii=False)
-
-                    if len(text_repr) > CHUNK_SIZE:
-                        chunks.extend(chunk_text(text_repr))
-                    else:
-                        chunks.append(text_repr)
-
-            elif isinstance(data, dict):
-                text_repr = json.dumps(data, ensure_ascii=False)
-                chunks = chunk_text(text_repr)
-
-            else:
-                raise HTTPException(400, "Invalid JSON format")
-
-        # ==========================
-        # TEXT HANDLING
-        # ==========================
-        else:
-            if not isinstance(data, str) or not data.strip():
-                raise HTTPException(400, "File is empty")
-
-            chunks = chunk_text(data)
-
-        if not chunks:
-            raise HTTPException(400, "No chunks created")
-
-        # ==========================
-        # Embedding + Pinecone
-        # ==========================
-        vectors = []
-
-        for i, chunk in enumerate(chunks):
-            embedding = get_embedding(chunk)
-
-            vectors.append({
-                "id": f"{file.filename}_{i}",
-                "values": embedding,
-                "metadata": {
-                    "text": chunk,
-                    "filename": file.filename,
-                    "chunk_index": i
-                }
-            })
-
-        batch_size = 100
-        for i in range(0, len(vectors), batch_size):
-            index.upsert(vectors=vectors[i:i+batch_size])
-
-        return UploadResponse(
-            message="Upload successful",
-            filename=file.filename,
-            chunks_added=len(chunks)
-        )
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/query", response_model=QueryResponse)
-async def query_documents(request: QueryRequest):
-
-    try:
-        query_embedding = get_embedding(request.question)
-
-        results = index.query(
-            vector=query_embedding,
-            top_k=request.top_k,
-            include_metadata=True
-        )
-
-        if not results.matches:
-            return QueryResponse(
-                answer="No relevant information found.",
-                sources=[]
-            )
-
-        context_parts = []
-        sources = []
-
-        for i, match in enumerate(results.matches):
-            context_parts.append(f"[{i+1}] {match.metadata['text']}")
-
-            sources.append({
-                "chunk_id": match.id,
-                "filename": match.metadata["filename"],
-                "score": float(match.score),
-                "text_preview": match.metadata["text"][:200]
-            })
-
-        context = "\n\n".join(context_parts)
-
-        prompt = f"""
-Use the context below to answer the question.
-If answer not found, say so clearly.
-
-Context:
-{context}
-
-Question:
-{request.question}
-
-Answer:
-"""
-
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt
-        )
-
-        return QueryResponse(
-            answer=response.text,
-            sources=sources
-        )
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.delete("/clear")
-def clear_db():
-    index.delete(delete_all=True)
-    return {"message": "Database cleared"}
-
+@app.post("/upload")
+async def api_upload(file: UploadFile = File(...)):
+    content = await file.read()
+    count, err = process_file_content(file.filename, content)
+    if err: raise HTTPException(400, err)
+    return {"message": "Success", "chunks": count}
 
 @app.get("/stats")
-def stats():
-    stats = index.describe_index_stats()
-    return {
-        "total_vectors": stats.total_vector_count,
-        "dimension": stats.dimension
-    }
+def get_stats():
+    return index.describe_index_stats().to_dict()
 
+# ==============================
+# Gradio UI Design
+# ==============================
+
+def ui_upload(file_obj):
+    if file_obj is None: return "No file uploaded."
+    # Gradio delivers a file path in the temp directory
+    with open(file_obj.name, "rb") as f:
+        content = f.read()
+        name = os.path.basename(file_obj.name)
+        count, err = process_file_content(name, content)
+    return f"Uploaded {name}. Created {count} chunks." if not err else err
+
+with gr.Blocks(theme=gr.themes.Soft()) as demo:
+    gr.Markdown("# 🤖 Gemini RAG Assistant")
+
+    with gr.Tabs():
+        with gr.TabItem("Query"):
+            query_input = gr.Textbox(label="Your Question", placeholder="What is the document about?")
+            query_btn = gr.Button("Ask Gemini", variant="primary")
+            ans_output = gr.Textbox(label="Response")
+            src_output = gr.Markdown(label="Sources")
+
+            query_btn.click(perform_query, inputs=query_input, outputs=[ans_output, src_output])
+
+        with gr.TabItem("Upload Documents"):
+            file_input = gr.File(label="Upload TXT, PDF, or DOCX", file_types=[".pdf", ".txt", ".docx"])
+            upload_btn = gr.Button("Process & Index")
+            status_output = gr.Textbox(label="Status")
+
+            upload_btn.click(ui_upload, inputs=file_input, outputs=status_output)
+
+# Mount Gradio to FastAPI
+app = gr.mount_gradio_app(app, demo, path="/")
 
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8010)
+    uvicorn.run(app, host="0.0.0.0", port=7860)
