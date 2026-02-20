@@ -14,7 +14,7 @@ from PyPDF2 import PdfReader
 import docx
 import io
 from dotenv import load_dotenv
-from sentence_transformers import SentenceTransformer #No Models
+#from sentence_transformers import SentenceTransformer #No Models
 
 # Load environment variables from .env file
 load_dotenv()
@@ -30,8 +30,8 @@ app = FastAPI(
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 INDEX_NAME = "gemini-rag"
-CHUNK_SIZE = 1000
-CHUNK_OVERLAP = 200
+CHUNK_SIZE = 800
+CHUNK_OVERLAP = 150
 
 if not PINECONE_API_KEY:
     raise ValueError("PINECONE_API_KEY environment variable not set")
@@ -48,7 +48,14 @@ pc = Pinecone(api_key=PINECONE_API_KEY)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 # Initialize embedding model
-embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+#embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+
+def get_embedding(text):
+    response = client.models.embed_content(
+        model="gemini-embedding-001",
+        contents=text
+    )
+    return response.embeddings[0].values
 
 # Create or connect to index
 def setup_index():
@@ -64,7 +71,8 @@ def setup_index():
         print(f"Creating new index: {INDEX_NAME}")
         pc.create_index(
             name=INDEX_NAME,
-            dimension=384,  # all-MiniLM-L6-v2 dimension
+            #dimension=384,  # all-MiniLM-L6-v2 dimension
+            dimension=3072,
             metric='cosine',
             spec=ServerlessSpec(cloud='aws', region='us-east-1')
         )
@@ -133,23 +141,23 @@ def chunk_text(text: str) -> List[str]:
 
     return chunks
 
-def get_embedding(text: str) -> List[float]:
-    """Generate embedding using Sentence Transformers"""
-    try:
-        embedding = embedding_model.encode(text)
-        return embedding.tolist()
-    except Exception as e:
-        print(f"Error generating embedding: {e}")
-        raise
+# def get_embedding(text: str) -> List[float]:
+#     """Generate embedding using Sentence Transformers"""
+#     try:
+#         embedding = embedding_model.encode(text)
+#         return embedding.tolist()
+#     except Exception as e:
+#         print(f"Error generating embedding: {e}")
+#         raise
 
-def get_query_embedding(text: str) -> List[float]:
-    """Generate embedding for query using Sentence Transformers"""
-    try:
-        embedding = embedding_model.encode(text)
-        return embedding.tolist()
-    except Exception as e:
-        print(f"Error generating query embedding: {e}")
-        raise
+# def get_query_embedding(text: str) -> List[float]:
+#     """Generate embedding for query using Sentence Transformers"""
+#     try:
+#         embedding = embedding_model.encode(text)
+#         return embedding.tolist()
+#     except Exception as e:
+#         print(f"Error generating query embedding: {e}")
+#         raise
 
 # API Endpoints
 @app.get("/")
@@ -238,7 +246,7 @@ async def upload_file(file: UploadFile = File(...)):
             })
 
         # Upsert to Pinecone in batches
-        batch_size = 100
+        batch_size = 20
         for i in range(0, len(vectors), batch_size):
             batch = vectors[i:i+batch_size]
             index.upsert(vectors=batch)
@@ -265,7 +273,8 @@ async def query_documents(request: QueryRequest):
     """
     try:
         # Get query embedding
-        query_embedding = get_query_embedding(request.question)
+        #query_embedding = get_query_embedding(request.question)
+        query_embedding = get_embedding(request.question)
 
         # Search Pinecone
         results = index.query(
